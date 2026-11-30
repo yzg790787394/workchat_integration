@@ -1,4 +1,4 @@
-# Home Assistant 企微通集成 v2.0.0
+# Home Assistant 企微通集成 v2.0.0（fork 版：新增语音接收）
 
 https://img.shields.io/github/v/release/yzg790787394/workchat_integration](https://github.com/yzg790787394/workchat_integration/releases)
 https://img.shields.io/badge/License-MIT-yellow.svg](https://github.com/yzg790787394/workchat_integration/blob/main/LICENSE)
@@ -17,6 +17,7 @@ https://img.shields.io/badge/HACS-Custom-orange.svg](https://github.com/hacs/int
 ## 🌟 功能概览
 
 - 📨 **消息发送**：支持多种消息类型发送到企业微信
+- 🎤 **语音接收（fork 新增）**：接收微信语音，自动下载 AMR → ffmpeg 转码 → HA STT 识别成文字
 - 📤 **文件上传**：上传媒体文件到企业微信服务器
 - 🔄 **双向通信**：接收企业微信的消息回调并处理
 - 📊 **传感器集成**：将接收的消息和状态展示为传感器实体
@@ -293,6 +294,20 @@ data:
   - 上传时间：上传完成时间
   - 文件路径：本地文件路径
   - media_id：上传后获得的媒体ID
+
+## 🎤 语音接收（fork 新增）
+
+本 fork 在接收侧新增了 `voice` 消息处理：收到微信语音后，自动完成「下载 → 转码 → 识别 → 复用文本链路」。
+
+1. 回调收到 `MsgType=voice`，取 `MediaId` + `Format`（amr）
+1. 调企微 `media/get` 接口下载语音文件（AMR-NB，8kHz）
+1. ffmpeg 转 `s16le / 16kHz / 单声道` PCM
+1. 调 HA 内置 STT（Wyoming Faster Whisper 等）识别成文字
+1. 以 `workchat_message`（type=text）事件重新触发，复用文本消息的自动化
+
+**前置条件**：Home Assistant 已配置 STT（设置 → 语音助手 → 语音转文字）。
+
+**使用**：直接在企业微信给应用发语音，识别结果会像普通文本消息一样进入文本传感器并触发自动化。
 
 ## ⚡ 高级功能
 

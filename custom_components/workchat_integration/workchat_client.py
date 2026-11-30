@@ -2,9 +2,12 @@ import os
 import logging
 import requests
 import hashlib
+import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from homeassistant.util import dt as dt_util
+from homeassistant.components import stt
 from homeassistant.components.http import HomeAssistantView
 from aiohttp import web
 from .const import DOMAIN, API_BASE, CONF_EXTERNAL_URL, CONF_PROXY
@@ -438,6 +441,9 @@ class WorkChatClient:
         elif msg_type == "image":
             event_data["pic_url"] = xml_tree.find("PicUrl").text
             event_data["media_id"] = xml_tree.find("MediaId").text
+        elif msg_type == "voice":
+            event_data["media_id"] = xml_tree.find("MediaId").text
+            event_data["format"] = xml_tree.find("Format").text
         elif msg_type == "location":
             location_x = xml_tree.find("Location_X").text
             location_y = xml_tree.find("Location_Y").text
@@ -458,9 +464,122 @@ class WorkChatClient:
                 })
         
         self.hass.bus.async_fire("workchat_message", event_data)
-        
+
+        # 语音消息：异步下载 + 转码 + STT，识别结果以 text 事件触发后续自动化
+        if msg_type == "voice":
+            self.hass.async_create_task(self._process_voice_message(event_data))
+
         return self._generate_response("success")
     
+    async def _process_voice_message(self, event_data):
+        """处理语音消息：下载 -> 转码 -> STT -> 以 text 事件触发后续链路"""
+        media_id = event_data.get("media_id")
+        user = event_data.get("user")
+        timestamp = event_data.get("timestamp")
+        agent_id = event_data.get("agent_id")
+        try:
+            _LOGGER.info("收到语音消息，开始处理 media_id=%s", media_id)
+            amr_bytes = await self.download_media(media_id)
+            _LOGGER.info("语音下载完成，大小 %d 字节", len(amr_bytes))
+            text = await self.transcribe_voice(amr_bytes)
+            if not text:
+                _LOGGER.warning("语音识别结果为空")
+                return
+            _LOGGER.info("语音识别成功: %s", text)
+            # 以 text 事件触发现有文本传感器与自动化
+            self.hass.bus.async_fire("workchat_message", {
+                "user": user,
+                "type": "text",
+                "content": text,
+                "timestamp": timestamp,
+                "agent_id": agent_id,
+            })
+        except Exception as e:
+            _LOGGER.error("处理语音消息失败: %s", str(e))
+
+    async def download_media(self, media_id):
+        """下载临时媒体文件（语音为 amr 格式）"""
+        access_token = await self.get_access_token()
+        if not access_token:
+            raise Exception("无法获取Access Token")
+        url = f"{API_BASE}/media/get?access_token={access_token}&media_id={media_id}"
+
+        def _download():
+            response = requests.get(url, proxies=self.proxies, timeout=30)
+            if response.status_code != 200:
+                raise Exception(f"下载媒体失败 HTTP {response.status_code}")
+            content_type = response.headers.get("Content-Type", "")
+            if "json" in content_type.lower():
+                data = response.json()
+                raise Exception(f"下载媒体失败: {data.get('errmsg', '未知错误')}")
+            return response.content
+
+        return await self.hass.async_add_executor_job(_download)
+
+    async def transcribe_voice(self, amr_bytes):
+        """amr 转 pcm16(16k/mono) 后送 STT，返回识别文字"""
+        pcm_bytes = await self.hass.async_add_executor_job(self._amr_to_pcm, amr_bytes)
+        _LOGGER.info("转码完成，PCM 大小 %d 字节", len(pcm_bytes))
+        return await self._stt_transcribe(pcm_bytes)
+
+    def _amr_to_pcm(self, amr_bytes):
+        """用 ffmpeg 把 amr 转为 16k/mono/16bit PCM"""
+        amr_path = None
+        pcm_path = None
+        try:
+            fd, amr_path = tempfile.mkstemp(suffix=".amr")
+            os.close(fd)
+            with open(amr_path, "wb") as f:
+                f.write(amr_bytes)
+            pcm_path = amr_path + ".pcm"
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", amr_path,
+                 "-f", "s16le", "-ar", "16000", "-ac", "1", pcm_path],
+                check=True, capture_output=True, timeout=30,
+            )
+            with open(pcm_path, "rb") as f:
+                return f.read()
+        finally:
+            if amr_path and os.path.exists(amr_path):
+                os.unlink(amr_path)
+            if pcm_path and os.path.exists(pcm_path):
+                os.unlink(pcm_path)
+
+    async def _stt_transcribe(self, pcm_bytes):
+        """调用 HA 的 STT 引擎把 PCM 转为文字"""
+        entity_id = self._find_stt_entity()
+        if not entity_id:
+            raise Exception("未找到支持中文的 STT 实体，请确认已添加 Wyoming STT 集成")
+        provider = stt.async_get_speech_to_text_entity(self.hass, entity_id)
+        if not provider:
+            raise Exception(f"无法获取 STT 引擎 {entity_id}")
+        metadata = stt.SpeechMetadata(
+            language="zh-cn",
+            format=stt.AudioFormats.WAV,
+            codec=stt.AudioCodecs.PCM,
+            bit_rate=stt.AudioBitRates.BITRATE_16,
+            sample_rate=stt.AudioSampleRates.SAMPLERATE_16000,
+            channel=stt.AudioChannels.CHANNEL_MONO,
+        )
+
+        async def chunks():
+            chunk_size = 3200
+            for i in range(0, len(pcm_bytes), chunk_size):
+                yield pcm_bytes[i:i + chunk_size]
+
+        result = await provider.async_process_audio_stream(metadata, chunks())
+        if result.result == stt.SpeechResultState.SUCCESS and result.text:
+            return result.text.strip()
+        return None
+
+    def _find_stt_entity(self):
+        """查找第一个支持中文的 STT 实体"""
+        for state in self.hass.states.async_all("stt"):
+            provider = stt.async_get_speech_to_text_entity(self.hass, state.entity_id)
+            if provider and any(lang.startswith("zh") for lang in provider.supported_languages):
+                return state.entity_id
+        return None
+
     def _generate_response(self, content):
         timestamp = str(int(time.time()))
         nonce = "123456"

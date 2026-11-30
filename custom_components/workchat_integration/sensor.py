@@ -18,6 +18,11 @@ ENTITY_DESCRIPTIONS = {
         name="企微通图片消息",
         icon="mdi:image",
     ),
+    "voice": SensorEntityDescription(
+        key="voice",
+        name="企微通语音消息",
+        icon="mdi:microphone",
+    ),
     "location": SensorEntityDescription(
         key="location",
         name="企微通位置消息",
@@ -137,6 +142,21 @@ class WorkChatImageSensor(WeComBaseEntity):
         return {
             "pic_url": self.msg_data.get("pic_url", ""),
             "media_id": self.msg_data.get("media_id", "")
+        }
+
+class WorkChatVoiceSensor(WeComBaseEntity):
+    """企微通语音消息实体"""
+
+    def __init__(self, client, entry):
+        super().__init__(client, entry, "voice")
+
+    def _get_primary_value(self):
+        return self.msg_data.get("media_id", "")
+
+    def _get_type_specific_attrs(self):
+        return {
+            "media_id": self.msg_data.get("media_id", ""),
+            "format": self.msg_data.get("format", ""),
         }
 
 class WorkChatLocationSensor(WeComBaseEntity):
@@ -282,6 +302,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities = [
         WorkChatTextSensor(client, entry),
         WorkChatImageSensor(client, entry),
+        WorkChatVoiceSensor(client, entry),
         WorkChatLocationSensor(client, entry),
         WorkChatCallbackInfoSensor(client, entry),
         WorkChatMediaUploadSensor(client, entry),

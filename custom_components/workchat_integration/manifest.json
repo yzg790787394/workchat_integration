@@ -1,7 +1,7 @@
 {
   "domain": "workchat_integration",
   "name": "企微通",
-  "version": "2026.4.19",
+  "version": "2026.11.30",
   "config_flow": true,
   "documentation": "https://github.com/yzg790787394/workchat_integration",
   "issue_tracker": "https://github.com/yzg790787394/workchat_integration/issues",

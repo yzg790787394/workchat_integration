@@ -425,6 +425,7 @@ class WorkChatClient:
             return "XML解析失败", 400
         
         msg_type = xml_tree.find("MsgType").text
+        _LOGGER.info("企微回调消息类型=%s", msg_type)
         user_id = xml_tree.find("FromUserName").text
         create_time = int(xml_tree.find("CreateTime").text)
         agent_id = int(xml_tree.find("AgentID").text)
